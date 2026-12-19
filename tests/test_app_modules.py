@@ -207,6 +207,139 @@ class AvalancheNormalizationTests(unittest.TestCase):
             )
 
 
+class ServerAvalancheTests(unittest.TestCase):
+    """Avalanche Canada forecasts come from the server's /avyjson, with the
+    credit, link, issue and expiry times its terms require."""
+
+    URL = "https://avalanche.ca/forecasts/abc_def"
+    NOW = avalanche.datetime.datetime(2026, 12, 19, 12, tzinfo=avalanche.datetime.timezone.utc)
+
+    def doc(self, **over):
+        d = {
+            "status": "ok",
+            "source": {"provider": "avalanche.ca"},
+            "attribution": {
+                "text": "Avalanche forecast from Parks Canada",
+                "issuer_name": "Parks Canada",
+                "distributor": "Avalanche Canada",
+                "url": self.URL,
+            },
+            "validity": {"expires_at": "2026-12-19T23:00:00+00:00"},
+            "forecast": {
+                "title": "Banff",
+                "danger": {"alpine": "3 - Considerable", "treeline": "2 - Moderate",
+                           "below_treeline": "1 - Low"},
+                "summary": "Storm  slab\nreactive.",
+                "issued": "2026-12-18T23:00:00+00:00",
+                "valid_until": "2026-12-19T23:00:00+00:00",
+                "timezone": "America/Toronto",
+                "url": self.URL,
+            },
+        }
+        d.update(over)
+        return d
+
+    def test_current_forecast_carries_credit_link_and_times(self):
+        f = avalanche.parse_server_avy_doc(self.doc(), now=self.NOW)
+        self.assertEqual(f["credit"], "Avalanche forecast from Parks Canada")
+        self.assertEqual(f["url"], self.URL)
+        self.assertEqual(f["issued"], "Dec 18 18:00 EST")
+        self.assertEqual(f["expires"], "Dec 19 18:00 EST")
+        self.assertEqual(f["danger"]["alpine"], "3 - Considerable")
+        self.assertEqual(f["summary"], "Storm slab reactive.")
+
+    def test_withdrawn_statuses_show_a_message_not_a_forecast(self):
+        for status, words in (("expired", "expired"), ("fetch_failed", "unavailable"),
+                              ("auth_failure", "unavailable"), ("off_season", "No avalanche"),
+                              ("no_report", "No avalanche"), ("something_new", "unavailable")):
+            with self.subTest(status=status):
+                with self.assertRaises(RuntimeError) as ctx:
+                    avalanche.parse_server_avy_doc(self.doc(status=status), now=self.NOW)
+                self.assertIn(words, str(ctx.exception))
+
+    def test_forecast_past_expiry_is_not_shown(self):
+        later = self.NOW + avalanche.datetime.timedelta(hours=12)
+        with self.assertRaises(RuntimeError) as ctx:
+            avalanche.parse_server_avy_doc(self.doc(), now=later)
+        self.assertIn("expired", str(ctx.exception))
+
+    def test_off_host_or_unsafe_links_are_dropped(self):
+        for bad in ("https://evil.example/forecast", "http://avalanche.ca/f",
+                    "https://user@avalanche.ca/f", "https://avalanche.ca:8443/f",
+                    "javascript:alert(1)", "https://avalanche.ca/a b"):
+            with self.subTest(url=bad):
+                d = self.doc()
+                d["attribution"]["url"] = bad
+                d["forecast"]["url"] = bad
+                self.assertEqual(avalanche.parse_server_avy_doc(d, now=self.NOW)["url"], "")
+
+    def test_us_centre_https_link_is_kept(self):
+        d = self.doc(source={"provider": "avalanche.org"})
+        d["attribution"] = {"text": "Avalanche forecast from NWAC", "url": "https://nwac.us/f"}
+        f = avalanche.parse_server_avy_doc(d, now=self.NOW)
+        self.assertEqual(f["url"], "https://nwac.us/f")
+
+    def test_credit_falls_back_to_issuer_name(self):
+        d = self.doc()
+        d["attribution"] = {"distributor": "Avalanche Canada"}
+        d["forecast"]["issuer"] = {"name": "Avalanche Canada"}
+        f = avalanche.parse_server_avy_doc(d, now=self.NOW)
+        self.assertEqual(f["credit"], "Avalanche forecast from Avalanche Canada")
+
+    def test_unknown_zone_formats_in_utc(self):
+        self.assertEqual(
+            avalanche.format_forecast_time("2026-12-18T23:00:00Z", "Not/AZone"),
+            "Dec 18 23:00 UTC",
+        )
+
+    def test_canadian_resort_reads_server_never_avalanche_ca(self):
+        meta = {"Lake Louise": {"slug": "Lake_Louise", "lat": 51.44, "lon": -116.16}}
+        resp = mock.Mock(status_code=200, content=b"{}")
+        resp.json.return_value = self.doc()
+        with mock.patch.object(resorts, "load_resort_meta", return_value=meta), \
+                mock.patch.object(avalanche.requests, "get", return_value=resp) as get, \
+                mock.patch.object(avalanche, "parse_server_avy_doc", return_value={"ok": 1}) as parse:
+            self.assertEqual(avalanche._fetch_resort_forecast("Lake Louise", (51.44, -116.16)), {"ok": 1})
+        parse.assert_called_once_with(self.doc())
+        url = get.call_args[0][0]
+        self.assertEqual(url, "https://plow.snowscraper.ca/avyjson/Lake_Louise_avy.json")
+        self.assertNotIn("api.avalanche.ca", str(get.call_args_list))
+
+    def test_missing_server_document_reads_as_no_forecast(self):
+        meta = {"Lake Louise": {"slug": "Lake_Louise"}}
+        resp = mock.Mock(status_code=404, content=b"")
+        with mock.patch.object(resorts, "load_resort_meta", return_value=meta), \
+                mock.patch.object(avalanche.requests, "get", return_value=resp):
+            with self.assertRaises(RuntimeError) as ctx:
+                avalanche._fetch_resort_forecast("Lake Louise", None)
+        self.assertIn("No avalanche forecast", str(ctx.exception))
+
+    def test_snowgui_avalanche_imports_exist(self):
+        # snowgui.py needs Pi hardware to import, so a stale name in its
+        # import list would only show up as a crash at boot on the device.
+        import ast
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "snowgui.py").read_text())
+        names = [
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "snowscraper_app.avalanche"
+            for alias in node.names
+        ]
+        self.assertTrue(names)
+        missing = [n for n in names if not hasattr(avalanche, n)]
+        self.assertEqual(missing, [])
+
+    def test_base_url_override_and_slug_escaping(self):
+        meta = {"Odd": {"slug": "A/B C"}}
+        resp = mock.Mock(status_code=404, content=b"")
+        with mock.patch.dict(avalanche.os.environ, {"AVYJSON_BASE_URL": "https://staging.example/avyjson/"}), \
+                mock.patch.object(resorts, "load_resort_meta", return_value=meta), \
+                mock.patch.object(avalanche.requests, "get", return_value=resp) as get:
+            with self.assertRaises(RuntimeError):
+                avalanche._fetch_resort_forecast("Odd", None)
+        self.assertEqual(get.call_args[0][0], "https://staging.example/avyjson/A%2FB%20C_avy.json")
+
+
 class ResortSelectionTests(unittest.TestCase):
     """Country/region filters retain metadata order and legacy catch-all labels."""
 

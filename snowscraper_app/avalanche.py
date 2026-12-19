@@ -2,13 +2,18 @@
 
 Forecast data comes from three upstream systems with different schemas:
 
-* Avalanche Canada uses a point lookup based on resort latitude/longitude;
+* Avalanche Canada forecasts are read from the Snow Plow server's published
+  ``/avyjson/<slug>_avy.json``, never from api.avalanche.ca directly. From
+  2027-01-15 Avalanche Canada's API needs a key, which lives only on the
+  server; the server also carries the credit, link, issue and expiry times its
+  terms of use require us to show (terms v1, 2026-12-17, 4.1-4.3, 5.1, 6.1);
 * NWAC products are selected by forecast-zone id or name; and
 * CAIC products are selected by forecast-zone name.
 
 This module normalizes those providers to one dictionary containing title,
-region, danger ratings, summary, and issued time.  The touchscreen screens can
-therefore render a forecast without knowing which provider supplied it.
+region, danger ratings, summary, and issued time (plus, from the server,
+expiry, credit and link).  The touchscreen screens can therefore render a
+forecast without knowing which provider supplied it.
 
 Network timeouts, response validation, selection order, and error messages
 intentionally match the original snowgui.py implementation. Cache behavior
@@ -28,6 +33,12 @@ from html import unescape
 from typing import Optional
 
 import requests
+from urllib.parse import quote, urlsplit
+
+try:
+    from zoneinfo import ZoneInfo  # Python 3.9+, as on Raspberry Pi OS
+except Exception:  # pragma: no cover
+    ZoneInfo = None
 
 try:
     import yaml  # Optional; a small built-in parser is used when unavailable.
@@ -36,9 +47,12 @@ except Exception:
 
 
 RESORT_META_FILE = "conf/resorts_meta.yaml"
-AVY_POINT_URL = "https://api.avalanche.ca/forecasts/en/products/point"
+# The server's published avalanche documents; the slug is the resort's Snow
+# Plow slug ("Lake_Louise"). Overridable for a staging server.
+DEFAULT_AVYJSON_BASE_URL = "https://plow.snowscraper.ca/avyjson"
+AVYJSON_TIMEOUT_SECONDS = 12
 AVY_HEADERS = {
-    "User-Agent": "SnowGUI-Avy/0.1 (+https://www.snowscraper.ca)",
+    "User-Agent": "SnowGUI-Avy/0.2 (+https://www.snowscraper.ca)",
     "Accept": "application/json",
 }
 NWAC_API_BASE = "https://api.avalanche.org/v2/public"
@@ -580,54 +594,148 @@ def _pick_latest_caic_product_id(products, zone_name: str) -> int:
     return int(newest[0]["id"])
 
 
-def _fetch_point_forecast(lat: float, lon: float) -> dict:
-    """
-    Behaves like avytest.py's render_summary pipeline:
-    - Call point endpoint
-    - Normalize list/dict response
-    - Prefer report.* fields for title/highlights/danger ratings
-    """
-    params = {"lat": f"{lat:.6f}", "long": f"{lon:.6f}"}
+def _avyjson_base_url() -> str:
+    configured = os.getenv("AVYJSON_BASE_URL", DEFAULT_AVYJSON_BASE_URL).strip()
+    return (configured or DEFAULT_AVYJSON_BASE_URL).rstrip("/")
+
+
+def _get_resort_slug(name: str) -> Optional[str]:
     try:
-        resp = requests.get(AVY_POINT_URL, params=params, headers=AVY_HEADERS, timeout=12)
-    except Exception as e:
-        raise RuntimeError(f"Forecast fetch failed: {e}")
+        from .resorts import load_resort_meta
 
-    if resp.status_code != 200:
-        raise RuntimeError(f"avalanche.ca returned HTTP {resp.status_code}: {resp.text[:200]}")
+        all_meta = load_resort_meta()
+    except Exception:
+        all_meta = _load_resort_meta()
+    slug = str((all_meta.get(name) or {}).get("slug") or "").strip()
+    return slug or None
 
+
+# What the screen says for each status the server publishes in place of a
+# current forecast. A withdrawn forecast is never shown (terms 6.1, 9.4).
+SERVER_STATUS_MESSAGES = {
+    "off_season": "No avalanche forecast is issued for this area right now.",
+    "no_report": "No avalanche forecast is available for this area right now.",
+    "expired": "The last avalanche forecast has expired. No newer forecast is available yet.",
+    "fetch_failed": "Avalanche forecast temporarily unavailable.",
+    "auth_failure": "Avalanche forecast temporarily unavailable.",
+}
+
+
+def _safe_forecast_url(url, avalanche_canada: bool) -> str:
+    """The link behind the credit: https only, and on avalanche.ca for an
+    Avalanche Canada forecast. Anything else is dropped, not shown."""
+    if not isinstance(url, str) or not url or len(url) > 512 or any(c.isspace() for c in url):
+        return ""
     try:
-        payload = resp.json() if resp.content else {}
-    except Exception as e:
-        raise RuntimeError(f"Failed to parse avalanche.ca JSON: {e}")
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host or parts.username or parts.port:
+        return ""
+    if avalanche_canada and host not in ("avalanche.ca", "www.avalanche.ca"):
+        return ""
+    return url
 
-    # Normalize list/dict (API sometimes wraps in a list)
-    if isinstance(payload, list):
-        if not payload:
-            raise RuntimeError("No forecast returned for this point.")
-        product = payload[0]
-    elif isinstance(payload, dict):
-        product = payload
-    else:
-        raise RuntimeError("Unexpected response from avalanche.ca")
 
-    if not isinstance(product, dict):
-        raise RuntimeError("Unexpected forecast payload shape.")
+def format_forecast_time(value, tz_name: Optional[str] = None) -> str:
+    """ISO time -> "Dec 18 16:00 MST" in the forecast's own zone (UTC when
+    the zone is unknown to this Pi). Raw text when it is not a time."""
+    dt = _parse_iso_dt(value)
+    if dt is None:
+        return str(value or "")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    zone = None
+    if tz_name and ZoneInfo is not None:
+        try:
+            zone = ZoneInfo(str(tz_name))
+        except Exception:
+            zone = None
+    local = dt.astimezone(zone or datetime.timezone.utc)
+    return local.strftime("%b %d %H:%M ") + (local.tzname() or "UTC")
 
-    report = product.get("report") or {}
-    area = product.get("area") or {}
 
-    issued_raw = report.get("dateIssued") or product.get("dateIssued") or _extract_issue(product)
-    issued_dt = _parse_iso_dt(issued_raw)
-    issued_fmt = issued_dt.strftime("%b %d %H:%M %Z") if issued_dt else issued_raw
+def parse_server_avy_doc(doc, now: Optional[datetime.datetime] = None) -> dict:
+    """Validate one published ``*_avy.json`` document into the screen dict.
 
+    Raises RuntimeError with the text the screen should show when there is no
+    current forecast to display.
+    """
+    if not isinstance(doc, dict):
+        raise RuntimeError("Unexpected avalanche forecast document.")
+    status = str(doc.get("status") or "ok")
+    if status != "ok":
+        raise RuntimeError(
+            SERVER_STATUS_MESSAGES.get(status, "Avalanche forecast temporarily unavailable.")
+        )
+    forecast = doc.get("forecast")
+    if not isinstance(forecast, dict):
+        raise RuntimeError(SERVER_STATUS_MESSAGES["no_report"])
+
+    validity = doc.get("validity") if isinstance(doc.get("validity"), dict) else {}
+    expires_raw = validity.get("expires_at") or forecast.get("valid_until") or ""
+    expires_dt = _parse_iso_dt(expires_raw)
+    if expires_dt is not None:
+        if expires_dt.tzinfo is None:
+            expires_dt = expires_dt.replace(tzinfo=datetime.timezone.utc)
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        if now >= expires_dt:
+            # Republished late or the Pi lost its connection: an expired
+            # rating is not shown as current.
+            raise RuntimeError(SERVER_STATUS_MESSAGES["expired"])
+
+    tz_name = forecast.get("timezone") if isinstance(forecast.get("timezone"), str) else None
+    attribution = doc.get("attribution") if isinstance(doc.get("attribution"), dict) else {}
+    source = doc.get("source") if isinstance(doc.get("source"), dict) else {}
+    issuer = forecast.get("issuer") if isinstance(forecast.get("issuer"), dict) else {}
+    avalanche_canada = (
+        attribution.get("distributor") == "Avalanche Canada"
+        or source.get("provider") == "avalanche.ca"
+    )
+    credit = attribution.get("text")
+    if not isinstance(credit, str) or not credit.strip():
+        issuer_name = attribution.get("issuer_name") or issuer.get("name")
+        credit = f"Avalanche forecast from {issuer_name}" if issuer_name else ""
+    url = _safe_forecast_url(attribution.get("url") or forecast.get("url"), avalanche_canada)
+
+    danger = {"alpine": "N/A", "treeline": "N/A", "below_treeline": "N/A"}
+    raw_danger = forecast.get("danger") if isinstance(forecast.get("danger"), dict) else {}
+    for key in danger:
+        val = raw_danger.get(key)
+        if isinstance(val, str) and val.strip():
+            danger[key] = val.strip()
+
+    summary = forecast.get("summary")
+    summary = re.sub(r"\s+", " ", summary).strip() if isinstance(summary, str) else ""
+    issued_raw = forecast.get("issued") or ""
     return {
-        "title": report.get("title") or product.get("title") or product.get("name") or "Avalanche Forecast",
-        "region": area.get("name") or product.get("areaName") or product.get("region") or product.get("area"),
-        "danger": _extract_danger(product),
-        "summary": _extract_summary(product) or "No summary text available.",
-        "issued": issued_fmt or "",
+        "title": forecast.get("title") or "Avalanche Forecast",
+        "region": "",
+        "danger": danger,
+        "summary": summary or "No summary text available.",
+        "issued": format_forecast_time(issued_raw, tz_name) if issued_raw else "",
+        "expires": format_forecast_time(expires_raw, tz_name) if expires_raw else "",
+        "credit": credit.strip(),
+        "url": url,
     }
+
+
+def _fetch_server_forecast(slug: str) -> dict:
+    url = f"{_avyjson_base_url()}/{quote(slug, safe='')}_avy.json"
+    try:
+        resp = requests.get(url, headers=AVY_HEADERS, timeout=AVYJSON_TIMEOUT_SECONDS)
+    except Exception as e:
+        raise RuntimeError(f"Avalanche forecast fetch failed: {e}")
+    if resp.status_code == 404:
+        raise RuntimeError(SERVER_STATUS_MESSAGES["no_report"])
+    if resp.status_code != 200:
+        raise RuntimeError(f"Avalanche forecast unavailable (HTTP {resp.status_code}).")
+    try:
+        doc = resp.json() if resp.content else {}
+    except Exception as e:
+        raise RuntimeError(f"Failed to parse avalanche forecast JSON: {e}")
+    return parse_server_avy_doc(doc)
 
 
 def _fetch_nwac_forecast(resort_name: str, nwac_meta: dict) -> dict:
@@ -703,11 +811,10 @@ def _fetch_resort_forecast(resort_name: str, point) -> dict:
     if caic_meta:
         return _fetch_caic_forecast(resort_name, caic_meta)
 
-    if not point:
-        raise RuntimeError(
-            f"No lat/lon for '{resort_name}' in Snow API or {RESORT_META_FILE}."
-        )
-
-    lat, lon = point
-    return _fetch_point_forecast(lat, lon)
+    # Everything else is Avalanche Canada's, read from the server. `point` is
+    # no longer needed for it; the server matched the resort to its area.
+    slug = _get_resort_slug(resort_name)
+    if not slug:
+        raise RuntimeError(f"No Snow Plow slug for '{resort_name}'.")
+    return _fetch_server_forecast(slug)
 

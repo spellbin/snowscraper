@@ -127,7 +127,6 @@ from snowscraper_app.system import (
 from snowscraper_app.health import health_reporter
 from snowscraper_app.avalanche import (
     AVY_HEADERS,
-    AVY_POINT_URL,
     CAIC_CENTER_ID,
     CAIC_PRODUCTS_LIMIT,
     CAIC_RESORTS,
@@ -144,7 +143,6 @@ from snowscraper_app.avalanche import (
     _fetch_caic_forecast,
     _fetch_center_products,
     _fetch_nwac_forecast,
-    _fetch_point_forecast,
     _fetch_resort_forecast,
     _get_center_products,
     _get_resort_point,
@@ -719,19 +717,34 @@ def _load_avy_mask_assets():
     return _AVY_ASSETS
 
 
+# North American Public Avalanche Danger Scale colours. Avalanche Canada's API
+# terms (6.5) require a coloured rating to use its level's colour; this used to
+# paint Considerable, High and Extreme all the same red.
+AVY_DANGER_RGB = {
+    1: (0x50, 0xB8, 0x48),  # Low
+    2: (0xFF, 0xF2, 0x00),  # Moderate
+    3: (0xF7, 0x94, 0x1E),  # Considerable
+    4: (0xED, 0x1C, 0x24),  # High
+    5: (0x23, 0x1F, 0x20),  # Extreme
+}
+
+
+def _avy_level(val: str):
+    r = (val or "").strip().lower()
+    if r[:1] in "12345" and r[:1]:
+        return int(r[0])
+    for level, word in ((5, "extreme"), (4, "high"), (3, "considerable"), (2, "moderate"), (1, "low")):
+        if word in r:
+            return level
+    return None
+
+
 def _avy_color_for_rating(val: str):
-    """
-    Map danger rating string to RGBA fill.
-    Red = High/Considerable/Extreme, Yellow = Moderate, Green = Low.
-    """
-    r = (val or "").lower()
-    if not r or r == "n/a":
+    """Map a danger rating ("3 - Considerable", "High", ...) to an RGBA fill."""
+    level = _avy_level(val)
+    if level is None:
         return (120, 130, 150, 120)
-    if "low" in r or r.startswith("1"):
-        return (3, 109, 9, 180)
-    if "moderate" in r or "mod" in r or r.startswith("2"):
-        return (240, 178, 0, 190)
-    return (209, 9, 6, 190)
+    return AVY_DANGER_RGB[level] + ((215,) if level == 5 else (190,))
 
 
 # ----------------------------
@@ -1643,12 +1656,13 @@ class ChartScreen(Screen):
         present(img)
 
 # ---------------------------------------------------------------------
-# Avalanche Forecast (avalanche.ca point API)
+# Avalanche Forecast (text view)
 # ---------------------------------------------------------------------
 class AvyForecastScreen(Screen):
     """
     Minimal text-first avalanche forecast view for 320x240.
-    Pulls a point forecast from avalanche.ca using the resort's lat/lon.
+    Canadian forecasts come from the Snow Plow server's published copy of
+    Avalanche Canada's forecast; NWAC/CAIC from avalanche.org.
     """
     def __init__(self, screen_manager, hill):
         super().__init__()
@@ -1677,8 +1691,30 @@ class AvyForecastScreen(Screen):
         # Summary scroll controls (visible only when needed)
         self.add_button(Button(280, 36, 318, 60, "Up", lambda: self._scroll_summary(-2), visible=False))
         self.add_button(Button(280, 66, 318, 90, "Dn", lambda: self._scroll_summary(2), visible=False))
+        # Credit line (bottom-left): opens the forecast link. Placed in draw().
+        self.add_button(Button(-1, -1, -1, -1, "AvyCredit", self._open_link, visible=False))
 
         threading.Thread(target=self._load_forecast, daemon=True).start()
+
+    def _open_link(self):
+        f = self.forecast or {}
+        if f.get("url"):
+            self.screen_manager.set_screen(AvyLinkScreen(self.screen_manager, self, f["url"], f.get("credit", "")))
+
+    def _footer_lines(self):
+        """Issue/expiry times and the credit, shown with every forecast
+        (Avalanche Canada API terms 4.1, 6.1)."""
+        f = self.forecast or {}
+        lines = []
+        if f.get("issued"):
+            lines.append(("issued", f"Issued {f['issued']}"))
+        else:
+            lines.append(("issued", self._format_issue("", "")))
+        if f.get("expires"):
+            lines.append(("expires", f"Expires {f['expires']}"))
+        if f.get("credit"):
+            lines.append(("credit", f["credit"]))
+        return lines
 
     # ---------- Data ----------
     def _cycle_resort(self, direction: int):
@@ -1712,8 +1748,12 @@ class AvyForecastScreen(Screen):
         self.scroll_index = 0
         self._update_scroll_buttons()
 
+    def _footer_top(self):
+        return 226 - 13 * len(self._footer_lines()) if self.forecast else 225
+
     def _max_visible_lines(self):
-        available = max(0, 225 - self.summary_y)
+        # Summary heading (6 + 16 px) sits above the lines; the footer below.
+        available = max(0, self._footer_top() - 4 - (self.summary_y + 22))
         # Hard cap to avoid overlapping the Back button
         return max(1, min(7, available // self.summary_line_height))
 
@@ -1740,22 +1780,6 @@ class AvyForecastScreen(Screen):
         self._update_scroll_buttons()
         self.screen_manager.redraw()
 
-    def _rating_color(self, rating: str):
-        r = (rating or "").lower()
-        if not r or r == "n/a":
-            return (160, 170, 185)
-        if "low" in r:
-            return (80, 200, 120)
-        if "moderate" in r:
-            return (255, 215, 0)
-        if "considerable" in r:
-            return (255, 140, 0)
-        if "high" in r:
-            return (255, 69, 58)
-        if "extreme" in r:
-            return (255, 0, 0)
-        return (200, 220, 235)
-
     def _text_size(self, draw, text, font):
         try:
             bbox = draw.textbbox((0, 0), text, font=font)
@@ -1765,15 +1789,15 @@ class AvyForecastScreen(Screen):
 
     def _format_issue(self, issued: str, region: str = ""):
         if not issued:
-            return "Updated: unknown"
+            return "Issued: unknown"
         try:
             ts = issued.replace("Z", "+00:00")
             dt = datetime.datetime.fromisoformat(ts)
             stamp = dt.strftime("%b %d %H:%M")
         except Exception:
             stamp = issued
-        region_txt = f" Ã¢â‚¬Â¢ {region}" if region else ""
-        return f"Updated {stamp}{region_txt}"
+        region_txt = f" - {region}" if region else ""
+        return f"Issued {stamp}{region_txt}"
 
     # ---------- Draw ----------
     def draw(self, draw_obj):
@@ -1793,7 +1817,7 @@ class AvyForecastScreen(Screen):
             draw.text((12, header_y + 22), self.resort_name, fill=(190, 220, 255), font=body_font)
 
         # Visible navigation buttons
-        back_btn, prev_btn, next_btn, up_btn, down_btn = self.buttons
+        back_btn, prev_btn, next_btn, up_btn, down_btn = self.buttons[:5]
         btn_outline = (70, 90, 110)
         btn_fill = (24, 30, 40)
         label_fill = (220, 230, 240)
@@ -1831,11 +1855,26 @@ class AvyForecastScreen(Screen):
                 draw.text((12, y), line, fill=(210, 210, 210), font=small_font)
                 y += self.summary_line_height
 
-            issue_label = self._format_issue(
-                self.forecast.get("issued", ""), self.forecast.get("region", "")
-            )
-            issue_label_short = issue_label[:25]
-            draw.text((12, 225), issue_label_short, fill=(160, 180, 200), font=small_font)
+            # Footer, left of the Back button (x < 236).
+            credit_btn = self.buttons[5]
+            credit_btn.visible = False   # contains() ignores visible: park it off-screen
+            credit_btn.x1 = credit_btn.y1 = credit_btn.x2 = credit_btn.y2 = -1
+            fy = self._footer_top()
+            for kind, text in self._footer_lines():
+                if kind == "credit":
+                    linked = bool(self.forecast.get("url"))
+                    fill = (120, 190, 255) if linked else (190, 205, 220)
+                    credit_font = _fit_font(draw, text, 236 - 12 - 4)
+                    draw.text((12, fy), text, fill=fill, font=credit_font)
+                    tw = _text_w(draw, text, credit_font)
+                    if linked:
+                        draw.line((12, fy + 13, 12 + tw, fy + 13), fill=fill)
+                        credit_btn.x1, credit_btn.y1 = 4, fy - 4
+                        credit_btn.x2, credit_btn.y2 = min(236, 12 + tw + 8), min(239, fy + 17)
+                        credit_btn.visible = True
+                else:
+                    draw.text((12, fy), text, fill=(160, 180, 200), font=small_font)
+                fy += 13
         else:
             draw.text((12, y), "No forecast data.", fill=(220, 220, 220), font=body_font)
 
@@ -1851,6 +1890,118 @@ class AvyForecastScreen(Screen):
         if hasattr(self.screen_manager, "overlay"):
             self.screen_manager.overlay.update_base(img)
         present(img)
+
+# ---------------------------------------------------------------------
+# Forecast link (tap the credit)
+# ---------------------------------------------------------------------
+try:  # Optional: not installed by the updater. Without it the link is text.
+    import qrcode as _qrcode
+except Exception:
+    _qrcode = None
+
+
+def _text_w(draw, text, font):
+    try:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        return bbox[2] - bbox[0]
+    except Exception:
+        return draw.textsize(text, font=font)[0]
+
+
+def _fit_font(draw, text, max_w, sizes=(11, 10, 9, 8)):
+    """Largest of `sizes` at which `text` fits `max_w` px (the smallest if none
+    does). The credit is shown in full, never cut (Avalanche Canada terms 4.1)."""
+    font = None
+    for size in sizes:
+        font = _load_font(size=size)
+        if _text_w(draw, text, font) <= max_w:
+            break
+    return font
+
+
+def _wrap_px(draw, text, font, max_w, anywhere=False):
+    """Wrap by measured width. `anywhere` breaks between characters (URLs)."""
+    units = list(text) if anywhere else text.split()
+    sep = "" if anywhere else " "
+    lines, cur = [], ""
+    for unit in units:
+        trial = cur + (sep if cur else "") + unit
+        if cur and _text_w(draw, trial, font) > max_w:
+            lines.append(cur)
+            cur = unit
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+class AvyLinkScreen(Screen):
+    """The official forecast's link, which a touchscreen cannot open: a QR code
+    when the optional ``qrcode`` package is installed, the URL as text when not
+    (Avalanche Canada API terms 4.3). Tap anywhere to go back."""
+
+    def __init__(self, screen_manager, previous, url, credit=""):
+        super().__init__()
+        self.screen_manager = screen_manager
+        self.previous = previous
+        self.url = url
+        self.credit = credit
+        self.add_button(Button(0, 0, 319, 239, "Close", self._close, visible=False))
+
+    def _close(self):
+        self.screen_manager.set_screen(self.previous)
+
+    def _qr_image(self, size):
+        if _qrcode is None:
+            return None
+        try:
+            qr = _qrcode.QRCode(border=4, error_correction=_qrcode.constants.ERROR_CORRECT_L)
+            qr.add_data(self.url)
+            qr.make(fit=True)
+            img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+            scale = max(1, size // img.width)
+            return img.resize((img.width * scale, img.height * scale), Image.NEAREST)
+        except Exception:
+            logger.exception("QR build failed")
+            return None
+
+    def draw(self, draw_obj):
+        img = Image.new("RGB", (device.width, device.height), (12, 16, 26))
+        draw = ImageDraw.Draw(img)
+        font = _load_font(size=12)
+        qr = self._qr_image(220)
+        if qr is not None:
+            img.paste(qr, (8, (device.height - qr.height) // 2))
+            x = qr.width + 18
+            width = device.width - x - 6
+            y = 20
+            for line in _wrap_px(draw, self.credit, font, width):
+                draw.text((x, y), line, fill=(235, 245, 255), font=font)
+                y += 16
+            y = device.height - 86
+            for line in _wrap_px(draw, "Scan for the full forecast.", font, width) + ["", "Tap to close."]:
+                draw.text((x, y), line, fill=(200, 215, 230), font=font)
+                y += 16
+        else:
+            width = device.width - 24
+            y = 14
+            for line in _wrap_px(draw, self.credit, font, width):
+                draw.text((12, y), line, fill=(235, 245, 255), font=font)
+                y += 16
+            y += 8
+            draw.text((12, y), "Full forecast:", fill=(200, 215, 230), font=font)
+            y += 18
+            # The URL has no spaces: break it anywhere, in a smaller face.
+            url_font = _load_font(size=10)
+            for line in _wrap_px(draw, self.url, url_font, width, anywhere=True):
+                draw.text((12, y), line, fill=(150, 205, 255), font=url_font)
+                y += 14
+            draw.text((12, device.height - 22), "Tap to close.", fill=(200, 215, 230), font=font)
+        if hasattr(self.screen_manager, "overlay"):
+            self.screen_manager.overlay.update_base(img)
+        present(img)
+
 
 # ---------------------------------------------------------------------
 # Avalanche Forecast (mask overlay view)
@@ -1879,8 +2030,15 @@ class AvyMaskScreen(Screen):
         self.add_button(Button(280, 6, 312, 37, "PrevResort", lambda: self._cycle_resort(-1), visible=False))
         self.add_button(Button(280, 50, 312, 81, "NextResort", lambda: self._cycle_resort(1), visible=False))
         self.add_button(Button(270, 194, 313, 231, "Back", lambda: screen_manager.set_screen(MainMenuScreen(screen_manager, screen_manager.hill)), visible=False))
+        # Credit line (bottom-left): opens the forecast link. Sized in draw().
+        self.add_button(Button(-1, -1, -1, -1, "AvyCredit", self._open_link, visible=False))
 
         threading.Thread(target=self._load_forecast, daemon=True).start()
+
+    def _open_link(self):
+        f = self.forecast or {}
+        if f.get("url"):
+            self.screen_manager.set_screen(AvyLinkScreen(self.screen_manager, self, f["url"], f.get("credit", "")))
 
     # ---------- Data ----------
     def _cycle_resort(self, direction: int):
@@ -1907,6 +2065,37 @@ class AvyMaskScreen(Screen):
             return bbox[2] - bbox[0], bbox[3] - bbox[1]
         except Exception:
             return draw.textsize(text, font=font)
+
+    def _draw_footer(self, draw):
+        """Issue/expiry under the title, credit along the bottom: both on the
+        same view as the ratings (Avalanche Canada API terms 4.1, 6.1)."""
+        f = self.forecast or {}
+        small = _load_font(size=11)
+        times = []
+        if f.get("issued"):
+            times.append(f"Issued {f['issued']}")
+        if f.get("expires"):
+            times.append(f"Expires {f['expires']}")
+        for idx, text in enumerate(times):
+            tw, _ = self._text_size(draw, text, small)
+            x, y = (device.width - tw) // 2, 32 + idx * 13
+            draw.text((x, y), text, fill=(220, 232, 245), font=small)
+        credit_btn = self.buttons[4]
+        credit_btn.visible = False   # contains() ignores visible: park it off-screen
+        credit_btn.x1 = credit_btn.y1 = credit_btn.x2 = credit_btn.y2 = -1
+        credit = f.get("credit")
+        if credit:
+            linked = bool(f.get("url"))
+            fill = (150, 205, 255) if linked else (220, 232, 245)
+            credit_font = _fit_font(draw, credit, 262 - 8)   # left of the Back arrow
+            tw = _text_w(draw, credit, credit_font)
+            x, y = 8, 222
+            draw.rectangle((x - 3, y - 1, x + tw + 3, y + 15), fill=(12, 16, 26))
+            draw.text((x, y), credit, fill=fill, font=credit_font)
+            if linked:
+                draw.line((x, y + 13, x + tw, y + 13), fill=fill)
+                credit_btn.x1, credit_btn.y1, credit_btn.x2, credit_btn.y2 = 0, y - 6, min(265, x + tw + 8), 239
+                credit_btn.visible = True
 
     def _danger_tuple(self):
         danger = (self.forecast or {}).get("danger") or {}
@@ -1967,8 +2156,11 @@ class AvyMaskScreen(Screen):
         else:
             positions = [(195, 160), (195, 177), (195, 194)]
             for pos, val in zip(positions, ratings):
-                txt = str(val)
-                draw.text(pos, txt[:7], fill=(225, 225, 225), font=label_font)
+                # The number alone keeps every rating on the sign's brown
+                # board ("3 - Considerable" -> "3"); the band colour says the rest.
+                level = _avy_level(str(val))
+                draw.text(pos, str(level) if level else "-", fill=(225, 225, 225), font=label_font)
+            self._draw_footer(draw)
 
         if hasattr(self.screen_manager, "overlay"):
             self.screen_manager.overlay.update_base(img)
