@@ -32,54 +32,12 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
 fi
 
 # -----------------------------
-# Remove old watchdog if present
-# -----------------------------
-if systemctl list-unit-files | grep -q "^snowscraper.service"; then
-  echo "[INFO] Disabling/removing legacy snowscraper.service"
-  systemctl stop snowscraper.service || true
-  systemctl disable snowscraper.service || true
-  rm -f "${UNIT_DIR}/snowscraper.service"
-fi
-if systemctl list-unit-files | grep -q "^snowscraper.timer"; then
-  echo "[INFO] Disabling/removing legacy snowscraper.timer"
-  systemctl stop snowscraper.timer || true
-  systemctl disable snowscraper.timer || true
-  rm -f "${UNIT_DIR}/snowscraper.timer"
-fi
-
-# -----------------------------
-# Create snowscraper.service
-# -----------------------------
-echo "[INFO] Writing ${UNIT_DIR}/${SERVICE_NAME}"
-cat > "${UNIT_DIR}/${SERVICE_NAME}" <<EOF
-[Unit]
-Description=Snow Scraper GUI
-Wants=network-online.target
-After=network-online.target
-StartLimitIntervalSec=60
-StartLimitBurst=5
-
-[Service]
-Type=simple
-WorkingDirectory=${APP_DIR}
-ExecStart=${PYTHON_BIN} ${APP_DIR}/${APP_ENTRY}
-User=root
-Restart=always
-RestartSec=3
-MemoryMax=250M
-OOMPolicy=stop
-KillMode=control-group
-Environment=PYTHONUNBUFFERED=1
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# -----------------------------
 # Healthcheck script
 # -----------------------------
-echo "[INFO] Writing ${HC_SCRIPT}"
-cat > "${HC_SCRIPT}" <<'EOF'
+write_healthcheck() {
+local tmp
+tmp="$(mktemp)"
+cat > "${tmp}" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -148,9 +106,71 @@ sed -i \
   -e "s#__HEARTBEAT_TIMEOUT__#${HEARTBEAT_TIMEOUT}#g" \
   -e "s#__UPTIME_GRACE__#${UPTIME_GRACE}#g" \
   -e "s#__HEARTBEAT_RECHECK__#${HEARTBEAT_RECHECK}#g" \
-  "${HC_SCRIPT}"
+  "${tmp}"
 
-chmod +x "${HC_SCRIPT}"
+if cmp -s "${tmp}" "${HC_SCRIPT}"; then
+  echo "[INFO] ${HC_SCRIPT} is current"
+else
+  echo "[INFO] Writing ${HC_SCRIPT}"
+  # Rename into place so a running timer never sees a partial script.
+  install -m 755 "${tmp}" "${HC_SCRIPT}.new"
+  mv -f "${HC_SCRIPT}.new" "${HC_SCRIPT}"
+fi
+rm -f "${tmp}"
+}
+
+# The app runs this at startup, so a release that changes the healthcheck reaches
+# devices that only ever update the checkout.
+if [[ "${1:-}" == "--healthcheck-only" ]]; then
+  write_healthcheck
+  exit 0
+fi
+
+# -----------------------------
+# Remove old watchdog if present
+# -----------------------------
+if systemctl list-unit-files | grep -q "^snowscraper.service"; then
+  echo "[INFO] Disabling/removing legacy snowscraper.service"
+  systemctl stop snowscraper.service || true
+  systemctl disable snowscraper.service || true
+  rm -f "${UNIT_DIR}/snowscraper.service"
+fi
+if systemctl list-unit-files | grep -q "^snowscraper.timer"; then
+  echo "[INFO] Disabling/removing legacy snowscraper.timer"
+  systemctl stop snowscraper.timer || true
+  systemctl disable snowscraper.timer || true
+  rm -f "${UNIT_DIR}/snowscraper.timer"
+fi
+
+# -----------------------------
+# Create snowscraper.service
+# -----------------------------
+echo "[INFO] Writing ${UNIT_DIR}/${SERVICE_NAME}"
+cat > "${UNIT_DIR}/${SERVICE_NAME}" <<EOF
+[Unit]
+Description=Snow Scraper GUI
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+ExecStart=${PYTHON_BIN} ${APP_DIR}/${APP_ENTRY}
+User=root
+Restart=always
+RestartSec=3
+MemoryMax=250M
+OOMPolicy=stop
+KillMode=control-group
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+write_healthcheck
 
 # -----------------------------
 # Healthcheck oneshot service

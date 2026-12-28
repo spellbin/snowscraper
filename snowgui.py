@@ -94,6 +94,7 @@ from snowscraper_app.leds import (
     leds_set_brightness,
     leds_set_snow,
 )
+from snowscraper_app.timezones import apply_current_rules
 from snowscraper_app.system import (
     GITHUB_TOKEN,
     HEARTBEAT_FILE,
@@ -122,6 +123,7 @@ from snowscraper_app.system import (
     get_local_version,
     get_remote_version,
     heartbeat,
+    refresh_installed_healthcheck,
     update,
 )
 from snowscraper_app.health import health_reporter
@@ -3228,6 +3230,11 @@ def main():
     """
     global device, hill
 
+    # Before anything reads local time: alarms depend on it.
+    zone = apply_current_rules()
+    if zone:
+        logger.info("[Timezone] Using bundled rules for %s", zone)
+
     try:
         ensure_journald_volatile()
     except Exception as e:
@@ -3244,6 +3251,8 @@ def main():
         print(f"Ã¢Å¡Â Ã¯Â¸Â Touch init failed: {e}")
         touch = None
     calibrator = TouchCalibrator()
+
+    refresh_installed_healthcheck()
 
     # Start heartbeat
     heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)

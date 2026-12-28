@@ -40,6 +40,7 @@ GITHUB_TOKEN = None
 
 HEARTBEAT_FILE = "/home/pi/snowscraper/heartbeat.txt"
 HEARTBEAT_RAM_FILE = "/run/heartbeat.txt"
+HEALTHCHECK_SCRIPT = "/usr/local/bin/snowgui-healthcheck"
 HEARTBEAT_INTERVAL = 10
 
 # Volatile journald storage reduces routine writes to the Raspberry Pi SD card.
@@ -399,6 +400,27 @@ def update(version_str: str) -> bool:
     if _is_systemd():
         return _systemd_run_update(version_str)
     return _update_inline_git_checkout(version_str)
+
+
+def refresh_installed_healthcheck() -> bool:
+    """
+    Bring the installed healthcheck in line with this checkout.
+
+    Updates only change the repository, so without this a healthcheck fix never
+    reaches an existing appliance. Does nothing where the service was never
+    installed, and never raises: the GUI must start regardless.
+    """
+    try:
+        if os.geteuid() != 0 or not os.path.exists(HEALTHCHECK_SCRIPT):
+            return False
+        subprocess.run(
+            ["bash", os.path.join(LOCAL_REPO_PATH, "setup_service.sh"), "--healthcheck-only"],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        return True
+    except Exception as e:
+        print(f"[Healthcheck] Refresh failed: {e}")
+        return False
 
 
 def _ensure_heartbeat_symlink() -> bool:

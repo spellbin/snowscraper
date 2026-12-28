@@ -292,6 +292,10 @@ above for the pattern, and the `resolve_seeded_path` helper in
 snowscraper_app/storage.py. `tests/test_app_modules.py` fails if any such file
 becomes tracked again.
 
+At startup the app also refreshes /usr/local/bin/snowgui-healthcheck from
+setup_service.sh, so healthcheck fixes reach devices through a normal update.
+Changes to the systemd units still need setup_service.sh to be rerun.
+
 To manually update:
 
   git fetch --all --tags

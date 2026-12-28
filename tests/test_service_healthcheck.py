@@ -7,6 +7,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from snowscraper_app import system
 
 SETUP = Path(__file__).resolve().parents[1] / "setup_service.sh"
 
@@ -38,7 +41,7 @@ class HealthcheckTests(unittest.TestCase):
         os.utime(self.link, (now - link, now - link), follow_symlinks=False)
 
     def _restarted(self):
-        script = re.search(r"cat > \"\$\{HC_SCRIPT\}\" <<'EOF'\n(.*?)\nEOF\n",
+        script = re.search(r"cat > \"\$\{tmp\}\" <<'EOF'\n(.*?)\nEOF\n",
                            SETUP.read_text(), re.S).group(1)
         for token, value in {"HEARTBEAT_FILE": self.link, "HEARTBEAT_TIMEOUT": 120,
                              "UPTIME_GRACE": 0, "HEARTBEAT_RECHECK": 15}.items():
@@ -70,6 +73,35 @@ class HealthcheckTests(unittest.TestCase):
 
     def test_missing_heartbeat_does_not_restart(self):
         self.assertFalse(self._restarted())
+
+    def test_healthcheck_only_installs_script_and_nothing_else(self):
+        installed = self.dir / "installed"
+        installed.write_text("old")
+        text = SETUP.read_text()
+        text = re.sub(r'^HC_SCRIPT=.*$', f'HC_SCRIPT="{installed}"', text, flags=re.M)
+        text = text.replace('"${EUID:-$(id -u)}" -ne 0', "1 -eq 0")
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"}
+
+        def run():
+            subprocess.run(["bash", "-c", text, "setup", "--healthcheck-only"],
+                           env=env, check=True, capture_output=True, timeout=10)
+
+        run()
+        script = installed.read_text()
+        self.assertIn('HB="/home/pi/snowscraper/heartbeat.txt"', script)
+        self.assertNotIn("__", script)
+        self.assertTrue(os.access(installed, os.X_OK))
+        subprocess.run(["bash", "-n", str(installed)], check=True)
+        self.assertFalse(self.calls.exists(), "must not touch systemd")
+        inode = installed.stat().st_ino
+        run()
+        self.assertEqual(installed.stat().st_ino, inode, "unchanged script rewritten")
+
+    def test_startup_refresh_never_raises(self):
+        with mock.patch.object(system, "HEALTHCHECK_SCRIPT", str(SETUP)), \
+                mock.patch.object(system.os, "geteuid", return_value=0), \
+                mock.patch.object(system.subprocess, "run", side_effect=OSError("boom")):
+            self.assertFalse(system.refresh_installed_healthcheck())
 
     def test_unit_uses_a_valid_oom_policy(self):
         policy = re.search(r"^OOMPolicy=(.*)$", SETUP.read_text(), re.M).group(1)
