@@ -21,6 +21,7 @@ HEARTBEAT_TIMEOUT=120    # stale threshold
 UPTIME_GRACE=180         # skip checks for this long after (re)start
 BOOT_GRACE=120           # timer waits this long after boot before first run
 TIMER_INTERVAL=60        # check frequency in seconds
+HEARTBEAT_RECHECK=15     # confirm a stale result after this long (app writes every 10s)
 
 # -----------------------------
 # Root check
@@ -66,7 +67,7 @@ User=root
 Restart=always
 RestartSec=3
 MemoryMax=250M
-OOMPolicy=restart
+OOMPolicy=stop
 KillMode=control-group
 Environment=PYTHONUNBUFFERED=1
 
@@ -86,6 +87,7 @@ SERVICE="snowscraper.service"
 HB="__HEARTBEAT_FILE__"
 HEARTBEAT_TIMEOUT=__HEARTBEAT_TIMEOUT__
 UPTIME_GRACE=__UPTIME_GRACE__
+HEARTBEAT_RECHECK=__HEARTBEAT_RECHECK__
 
 # service active?
 if ! systemctl is-active --quiet "$SERVICE"; then
@@ -115,11 +117,25 @@ if [[ ! -f "$HB" ]]; then
   exit 0
 fi
 
-mt=$(stat -c %Y "$HB" 2>/dev/null || echo 0)
-age=$(( now_s - mt ))
+# Compare epoch with epoch (not /proc/uptime), and follow the symlink to the
+# RAM-backed file: the link's own mtime never changes.
+heartbeat_age() {
+  local mt
+  mt=$(stat -Lc %Y "$HB" 2>/dev/null || echo 0)
+  echo $(( $(date +%s) - mt ))
+}
+is_stale() { (( $1 > HEARTBEAT_TIMEOUT || $1 < 0 )); }
 
-if (( age > HEARTBEAT_TIMEOUT )); then
-  echo "Heartbeat stale: ${age}s > ${HEARTBEAT_TIMEOUT}s. Restarting ${SERVICE}."
+age=$(heartbeat_age)
+if is_stale "$age"; then
+  # An NTP clock step can make a live heartbeat look stale (or in the future).
+  # A live app rewrites it within seconds, so confirm before restarting.
+  sleep "$HEARTBEAT_RECHECK"
+  age=$(heartbeat_age)
+fi
+
+if is_stale "$age"; then
+  echo "Heartbeat stale: age ${age}s, limit ${HEARTBEAT_TIMEOUT}s. Restarting ${SERVICE}."
   systemctl restart "$SERVICE"
 else
   echo "Heartbeat OK: ${age}s <= ${HEARTBEAT_TIMEOUT}s."
@@ -131,6 +147,7 @@ sed -i \
   -e "s#__HEARTBEAT_FILE__#${HEARTBEAT_FILE//\//\\/}#g" \
   -e "s#__HEARTBEAT_TIMEOUT__#${HEARTBEAT_TIMEOUT}#g" \
   -e "s#__UPTIME_GRACE__#${UPTIME_GRACE}#g" \
+  -e "s#__HEARTBEAT_RECHECK__#${HEARTBEAT_RECHECK}#g" \
   "${HC_SCRIPT}"
 
 chmod +x "${HC_SCRIPT}"

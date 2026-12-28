@@ -213,7 +213,7 @@ class RunnerMemoryCapTests(unittest.TestCase):
     """The runner shares the GUI's MemoryMax cgroup, so it caps itself.
 
     Without the cap a tag-dense page near MAX_HTML_BYTES can push the cgroup
-    past its limit, and OOMPolicy=restart takes the touchscreen down with it.
+    past its limit, and OOMPolicy=stop takes the touchscreen down with it.
     """
 
     def test_the_cap_leaves_headroom_under_the_service_memory_limit(self):

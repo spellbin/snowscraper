@@ -16,7 +16,7 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 USER_AGENT = "SnowGUI-LocalScraper/1.0 (+https://www.snowscraper.ca)"
 MAX_DIAGNOSTIC_CHARS = 8192
 
-# The GUI service runs under MemoryMax=250M with OOMPolicy=restart, and this
+# The GUI service runs under MemoryMax=250M with OOMPolicy=stop, and this
 # runner is a child inside that same cgroup -- so memory spent parsing here is
 # charged against the touchscreen's budget.  BeautifulSoup builds a full node
 # tree, which for a tag-dense document near MAX_HTML_BYTES measured at roughly
